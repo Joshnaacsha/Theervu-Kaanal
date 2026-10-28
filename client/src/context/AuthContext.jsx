@@ -1,6 +1,9 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { getRedirectPath } from '../utils/authUtils';
+import { supabase } from '../config/supabase';
+import { API_BASE } from '../config';
+import { useT } from '../i18n/LanguageContext';
 
 const AuthContext = createContext(null);
 
@@ -11,6 +14,7 @@ export const AuthProvider = ({ children }) => {
     const [loading, setLoading] = useState(true);
     const [tokenExpiryWarning, setTokenExpiryWarning] = useState(false);
     const navigate = useNavigate();
+    const { t } = useT();
 
     const decodeToken = (token) => {
         if (!token) {
@@ -58,76 +62,96 @@ export const AuthProvider = ({ children }) => {
         return timeUntilExpiry < 5 * 60 * 1000; // 5 minutes
     };
 
-    const checkTokenExpiration = () => {
-        const token = localStorage.getItem('token');
-        if (!token) return;
-
-        const decoded = decodeToken(token);
-        if (!decoded) {
-            logout();
-            return;
-        }
-
-        const expiryTime = decoded.exp * 1000;
-        const now = Date.now();
-
-        if (now >= expiryTime) {
-            logout();
-            return;
-        }
-
-        if (isTokenExpiringSoon(decoded)) {
-            setTokenExpiryWarning(true);
-        } else {
-            setTokenExpiryWarning(false);
-        }
-    };
-
     useEffect(() => {
-        const token = localStorage.getItem('token');
-        const storedUser = localStorage.getItem('user');
-
-        console.log('Initial auth check:', { hasToken: !!token, hasStoredUser: !!storedUser });
-
-        if (token && storedUser) {
+        // Check active session
+        const initializeAuth = async () => {
             try {
-                const decoded = decodeToken(token);
-                console.log('Decoded token:', decoded);
+                if (!supabase) {
+                    // Local JWT mode: restore the stored session if the token is still valid
+                    const token = localStorage.getItem('token');
+                    const storedUser = localStorage.getItem('user');
+                    let decoded = null;
+                    try {
+                        decoded = token ? decodeToken(token) : null;
+                    } catch {
+                        decoded = null;
+                    }
+                    if (decoded && storedUser && (!decoded.exp || decoded.exp * 1000 > Date.now())) {
+                        setUser(JSON.parse(storedUser));
+                    } else {
+                        localStorage.removeItem('token');
+                        localStorage.removeItem('user');
+                        setUser(null);
+                    }
+                    return;
+                }
 
-                if (decoded && decoded.exp * 1000 > Date.now()) {
-                    // Token is valid, set user from localStorage with proper role casing
-                    const parsedUser = JSON.parse(storedUser);
-                    console.log('Parsed stored user:', parsedUser);
+                const { data: { session }, error } = await supabase.auth.getSession();
+                
+                if (error) {
+                    console.error('Session error:', error);
+                    setUser(null);
+                    setLoading(false);
+                    return;
+                }
 
-                    // Ensure consistent role casing
-                    parsedUser.role = parsedUser.role.charAt(0).toUpperCase() + parsedUser.role.slice(1).toLowerCase();
-                    console.log('Setting user state to:', parsedUser);
-                    setUser(parsedUser);
-
-                    // Check if token is expiring soon
-                    if (isTokenExpiringSoon(decoded)) {
-                        setTokenExpiryWarning(true);
+                if (session?.user) {
+                    // Get user details from stored data or fetch from backend
+                    const storedUser = localStorage.getItem('user');
+                    if (storedUser) {
+                        const parsedUser = JSON.parse(storedUser);
+                        setUser(parsedUser);
+                    } else {
+                        // If no stored user, try to fetch from backend
+                        await refreshUser(session.access_token);
                     }
                 } else {
-                    // Token expired, clear everything
-                    console.log('Token expired or invalid, logging out');
-                    logout();
+                    setUser(null);
                 }
             } catch (error) {
-                console.error('Error restoring session:', error);
-                logout();
+                console.error('Error initializing auth:', error);
+                setUser(null);
+            } finally {
+                setLoading(false);
             }
-        } else {
-            // No token or user data found
-            console.log('No auth data found, setting user to null');
-            setUser(null);
-        }
-        setLoading(false);
+        };
+
+        initializeAuth();
+
+        // Listen for auth changes
+        if (!supabase) return undefined;
+        const { data: { subscription } } = supabase.auth.onAuthStateChange(async (event, session) => {
+            console.log('Auth state changed:', event);
+            
+            if (event === 'SIGNED_IN' && session) {
+                const storedUser = localStorage.getItem('user');
+                if (storedUser) {
+                    setUser(JSON.parse(storedUser));
+                }
+            } else if (event === 'SIGNED_OUT') {
+                setUser(null);
+                localStorage.removeItem('user');
+                localStorage.removeItem('token');
+            } else if (event === 'TOKEN_REFRESHED') {
+                const newToken = session?.access_token;
+                if (newToken) {
+                    localStorage.setItem('token', newToken);
+                }
+            }
+        });
+
+        return () => {
+            subscription?.unsubscribe();
+        };
     }, []);
 
-    const refreshUser = async () => {
+    const refreshUser = async (token) => {
         try {
-            const response = await authenticatedFetch('https://theervu-kaanal.onrender.com/api/users/profile');
+            const response = await fetch(`${API_BASE}/api/users/profile`, {
+                headers: {
+                    'Authorization': `Bearer ${token || localStorage.getItem('token')}`
+                }
+            });
             const data = await response.json();
 
             if (response.ok) {
@@ -137,13 +161,9 @@ export const AuthProvider = ({ children }) => {
                 };
                 localStorage.setItem('user', JSON.stringify(userData));
                 setUser(userData);
-            } else {
-                // Handle case where profile fetch fails, maybe due to token expiry
-                logout();
             }
         } catch (error) {
             console.error('Error refreshing user data:', error);
-            logout(); // Logout on error to be safe
         }
     };
 
@@ -157,11 +177,6 @@ export const AuthProvider = ({ children }) => {
         localStorage.setItem('user', JSON.stringify(userData));
         setUser(userData);
     };
-
-    useEffect(() => {
-        const interval = setInterval(checkTokenExpiration, 30000); // Check every 30 seconds
-        return () => clearInterval(interval);
-    }, []);
 
     const login = async (email, password, department = null, employeeId = null, adminId = null) => {
         try {
@@ -180,7 +195,7 @@ export const AuthProvider = ({ children }) => {
             // Extract email if it's an object
             const emailValue = typeof email === 'object' ? email.email : email;
 
-            const response = await fetch(`https://theervu-kaanal.onrender.com${endpoint}`, {
+            const response = await fetch(`${API_BASE}${endpoint}`, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json'
@@ -201,10 +216,16 @@ export const AuthProvider = ({ children }) => {
                 throw new Error(data.error || 'Login failed');
             }
 
-            // Store token in localStorage
+            // Store Supabase token
             if (data.token) {
                 console.log('Storing auth data...');
                 localStorage.setItem('token', data.token);
+                
+                // Store refresh token if available
+                if (data.refreshToken) {
+                    localStorage.setItem('refreshToken', data.refreshToken);
+                }
+
                 // Ensure user role is properly cased
                 const userData = {
                     ...data.user,
@@ -212,10 +233,8 @@ export const AuthProvider = ({ children }) => {
                 };
                 console.log('Processed user data:', userData);
 
-                // Store user data in localStorage
+                // Store user data
                 localStorage.setItem('user', JSON.stringify(userData));
-                // Set user in state
-                console.log('Setting user state:', userData);
                 setUser(userData);
 
                 // Navigate based on role
@@ -233,10 +252,14 @@ export const AuthProvider = ({ children }) => {
         }
     };
 
-    const logout = () => {
+    const logout = async () => {
         try {
+            // Sign out from Supabase
+            if (supabase) await supabase.auth.signOut();
+            
             // Clear all auth-related data from localStorage
             localStorage.removeItem('token');
+            localStorage.removeItem('refreshToken');
             localStorage.removeItem('user');
 
             // Reset state
@@ -305,7 +328,7 @@ export const AuthProvider = ({ children }) => {
         }
 
         // Ensure URL starts with backend server address
-        const baseUrl = 'https://theervu-kaanal.onrender.com';
+        const baseUrl = `${API_BASE}`;
         const fullUrl = url.startsWith('http') ? url : `${baseUrl}${url}`;
 
         const defaultHeaders = {
@@ -368,7 +391,11 @@ export const AuthProvider = ({ children }) => {
     };
 
     if (loading) {
-        return <div>Loading...</div>;
+        return (
+            <div className="tk-boot" role="status" aria-label={t('common.loading')}>
+                <span className="tk-boot__mark" aria-hidden="true"><i /><i /><i /></span>
+            </div>
+        );
     }
 
     const value = {
@@ -386,7 +413,7 @@ export const AuthProvider = ({ children }) => {
         <AuthContext.Provider value={value}>
             {tokenExpiryWarning && (
                 <div className="fixed top-0 right-0 m-4 p-4 bg-yellow-100 border-l-4 border-yellow-500 text-yellow-700">
-                    <p>Your session is about to expire. Please save your work.</p>
+                    <p>{t('common.sessionExpiring')}</p>
                 </div>
             )}
             {children}

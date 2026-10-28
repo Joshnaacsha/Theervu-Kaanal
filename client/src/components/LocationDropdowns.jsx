@@ -1,7 +1,9 @@
 import React from 'react';
+import { useT } from '../i18n/LanguageContext';
 import { useLocationDropdowns } from '../hooks/useLocationDropdowns';
 
 const LocationDropdowns = ({ onLocationChange, initialValues = {} }) => {
+  const { t } = useT();
   const {
     districts,
     divisions,
@@ -34,18 +36,19 @@ const LocationDropdowns = ({ onLocationChange, initialValues = {} }) => {
   };
 
   return (
-    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-      <div>
-        <label className="block text-sm font-medium text-gray-700 mb-1">
-          District *
+    <div className="row g-3">
+      <div className="col-md-4">
+        <label htmlFor="loc-district" className="form-label">
+          {t('form.district')}*
         </label>
         <select
+          id="loc-district"
           value={selectedDistrict || initialValues.district || ''}
           onChange={handleDistrictSelect}
-          className="w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500"
+          className="form-select"
           required
         >
-          <option value="">Select District</option>
+          <option value="">{t('form.selectDistrict')}</option>
           {districts.map((district) => (
             <option key={district} value={district}>
               {district}
@@ -54,18 +57,19 @@ const LocationDropdowns = ({ onLocationChange, initialValues = {} }) => {
         </select>
       </div>
 
-      <div>
-        <label className="block text-sm font-medium text-gray-700 mb-1">
-          Division *
+      <div className="col-md-4">
+        <label htmlFor="loc-division" className="form-label">
+          {t('form.division')}*
         </label>
         <select
+          id="loc-division"
           value={selectedDivision || initialValues.division || ''}
           onChange={handleDivisionSelect}
-          className="w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500"
+          className="form-select"
           required
           disabled={!selectedDistrict}
         >
-          <option value="">Select Division</option>
+          <option value="">{t('form.selectDivision')}</option>
           {divisions.map((division) => (
             <option key={division} value={division}>
               {division}
@@ -74,18 +78,19 @@ const LocationDropdowns = ({ onLocationChange, initialValues = {} }) => {
         </select>
       </div>
 
-      <div>
-        <label className="block text-sm font-medium text-gray-700 mb-1">
-          Taluk *
+      <div className="col-md-4">
+        <label htmlFor="loc-taluk" className="form-label">
+          {t('form.taluk')}*
         </label>
         <select
+          id="loc-taluk"
           value={selectedTaluk || initialValues.taluk || ''}
           onChange={handleTalukSelect}
-          className="w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500"
+          className="form-select"
           required
           disabled={!selectedDivision}
         >
-          <option value="">Select Taluk</option>
+          <option value="">{t('form.selectTaluk')}</option>
           {taluks.map((taluk) => (
             <option key={taluk} value={taluk}>
               {taluk}

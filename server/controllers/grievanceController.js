@@ -7,6 +7,7 @@ import { mapCategoryToDepartment } from '../utils/departmentMapper.js';
 import Admin from '../models/Admin.js';
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { createNotification } from './notificationController.js';
+import { evaluateEscalation, withEngine } from '../utils/escalationEngine.js';
 
 // Update resource management
 export const updateResourceManagement = async (req, res) => {
@@ -85,6 +86,12 @@ export const getResourceManagement = async (req, res) => {
     }
 };
 
+// Grievances are addressed either by Mongo _id or by the public petitionId (GRVxxxxxx)
+const findGrievanceByAnyId = (id) =>
+    mongoose.Types.ObjectId.isValid(id) && String(new mongoose.Types.ObjectId(id)) === id
+        ? Grievance.findById(id)
+        : Grievance.findOne({ petitionId: id });
+
 // Update timeline stage
 export const updateTimelineStage = async (req, res) => {
     try {
@@ -96,7 +103,7 @@ export const updateTimelineStage = async (req, res) => {
             return res.status(400).json({ error: 'All timeline stage fields are required' });
         }
 
-        const grievance = await Grievance.findById(id);
+        const grievance = await findGrievanceByAnyId(id);
         if (!grievance) {
             return res.status(404).json({ error: 'Grievance not found' });
         }
@@ -128,7 +135,7 @@ export const getTimelineStages = async (req, res) => {
     try {
         const { id } = req.params;
 
-        const grievance = await Grievance.findOne({ petitionId: id });
+        const grievance = await findGrievanceByAnyId(id);
         if (!grievance) {
             return res.status(404).json({ error: 'Grievance not found' });
         }
@@ -221,9 +228,41 @@ const analyzePriorityLocally = (grievance) => {
         ]
     };
 
+    // The same signals in Tamil and Hindi, so a petition written in the
+    // petitioner's own language is ranked the same way. Phrases, not single
+    // short words, to avoid matching inside unrelated words.
+    const indicHighPriorityKeywords = {
+        rto: [
+            'விபத்து', 'உயிரிழப்பு', 'காயம்', 'மோதி', 'குடிபோதை', 'அபாயகரமான',
+            'दुर्घटना', 'हादसा', 'मौत', 'घायल', 'टक्कर', 'नशे में', 'खतरनाक', 'ख़तरनाक'
+        ],
+        water: [
+            'குடிநீர் இல்லை', 'தண்ணீர் இல்லை', 'கழிவுநீர்', 'மாசடைந்த', 'அசுத்தமான', 'குழாய் உடைந்த', 'வெள்ளம்', 'நோய்',
+            'पानी नहीं', 'दूषित', 'गंदा पानी', 'सीवर', 'पाइप फट', 'बाढ़', 'बीमारी'
+        ],
+        electricity: [
+            'மின்சாரம் தாக்கி', 'மின் கம்பி அறுந்து', 'அறுந்து விழுந்த', 'தீப்பொறி', 'தீ விபத்து', 'மின்மாற்றி வெடி', 'மின் தடை', 'மின்கசிவு',
+            'करंट', 'बिजली का झटका', 'तार टूट', 'चिंगारी', 'आग लग', 'ट्रांसफॉर्मर फट', 'ट्रांसफ़ॉर्मर फट', 'बिजली गुल', 'बिजली नहीं', 'शॉर्ट सर्किट'
+        ]
+    };
+    const indicMediumPriorityKeywords = {
+        rto: [
+            'உரிமம் புதுப்பி', 'ஓட்டுநர் உரிமம்', 'பதிவு புதுப்பி', 'சாலை வரி', 'போக்குவரத்து நெரிசல்', 'வாகனத் தகுதி',
+            'लाइसेंस', 'नवीनीकरण', 'पंजीकरण', 'परमिट', 'रोड टैक्स', 'जाम', 'फिटनेस'
+        ],
+        water: [
+            'கசிவு', 'குறைந்த அழுத்தம்', 'குடிநீர் மீட்டர்', 'குடிநீர் கட்டணம்', 'வடிகால்', 'குடிநீர் இணைப்பு',
+            'रिसाव', 'लीकेज', 'कम दबाव', 'पानी का मीटर', 'पानी का बिल', 'नाली', 'पानी का कनेक्शन'
+        ],
+        electricity: [
+            'மின்னழுத்த ஏற்ற இறக்கம்', 'மின் கட்டணம்', 'மின் மீட்டர்', 'பராமரிப்பு',
+            'वोल्टेज', 'बिजली का बिल', 'बिजली का मीटर', 'रखरखाव'
+        ]
+    };
+
     // Get department-specific keywords
-    const deptHighPriority = highPriorityKeywords[department] || [];
-    const deptMediumPriority = mediumPriorityKeywords[department] || [];
+    const deptHighPriority = [...(highPriorityKeywords[department] || []), ...(indicHighPriorityKeywords[department] || [])];
+    const deptMediumPriority = [...(mediumPriorityKeywords[department] || []), ...(indicMediumPriorityKeywords[department] || [])];
 
     // Check for matches
     const hasHighPriority = deptHighPriority.some(keyword => combinedText.includes(keyword));
@@ -253,7 +292,77 @@ const analyzePriorityLocally = (grievance) => {
     }
 };
 
-// Update the createGrievance function's Gemini integration
+// Determine priority with Gemini when GEMINI_API_KEY is configured, otherwise
+// (or on any Gemini error) with the local keyword analysis above.
+export const determinePriority = async ({ title, description, department }) => {
+    const local = () => {
+        const r = analyzePriorityLocally({ title, description, department });
+        return {
+            priority: r.priority,
+            priorityExplanation: r.explanation,
+            impactAssessment: r.impactAssessment,
+            recommendedResponseTime: r.recommendedResponseTime,
+            source: 'local'
+        };
+    };
+
+    if (!process.env.GEMINI_API_KEY) return local();
+
+    try {
+        const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+        const model = genAI.getGenerativeModel({
+            model: process.env.GEMINI_MODEL || "gemini-2.0-flash",
+            generationConfig: { temperature: 0.2, maxOutputTokens: 512 }
+        });
+        const prompt = `Analyze the following grievance details and determine its priority level:
+
+Title: ${title}
+Description: ${description}
+Department: ${department}
+
+Consider public safety, service disruption, and time sensitivity.
+Respond in this exact format:
+PRIORITY: [High/Medium/Low]
+PRIORITY_EXPLANATION: [Brief explanation]
+IMPACT_ASSESSMENT: [Impact analysis]
+RECOMMENDED_RESPONSE_TIME: [Timeframe]`;
+        const result = await model.generateContent(prompt);
+        const text = result.response.text();
+        const pick = (re) => text.match(re)?.[1]?.trim();
+        const rawPriority = (pick(/PRIORITY:\s*([^\n]+)/i) || '').replace(/[^a-z]/gi, '');
+        const priority = ['High', 'Medium', 'Low'].find(p => p.toLowerCase() === rawPriority.toLowerCase());
+        if (!priority) return local();
+        return {
+            priority,
+            priorityExplanation: pick(/PRIORITY_EXPLANATION:\s*([^\n]+)/i) || 'Priority determined by AI analysis',
+            impactAssessment: pick(/IMPACT_ASSESSMENT:\s*([^\n]+)/i) || 'Impact assessment pending',
+            recommendedResponseTime: pick(/RECOMMENDED_RESPONSE_TIME:\s*([^\n]+)/i) || 'Standard response time',
+            source: 'gemini'
+        };
+    } catch (error) {
+        console.error('Gemini priority analysis failed, using local analysis:', error.message);
+        return local();
+    }
+};
+
+const ciEquals = (field, value) => ({ $expr: { $eq: [{ $toLower: `$${field}` }, String(value).toLowerCase()] } });
+
+// Officials for a jurisdiction: exact taluk/division/district match first, then
+// district level, then anyone in the department, so a grievance is never orphaned.
+export const findOfficialsForJurisdiction = async ({ department, taluk, district, division }) => {
+    let officials = await Official.find({
+        department,
+        $and: [ciEquals('taluk', taluk), ciEquals('district', district), ciEquals('division', division)]
+    });
+    if (officials.length) return { officials, matchLevel: 'jurisdiction' };
+
+    officials = await Official.find({ department, $and: [ciEquals('district', district)] });
+    if (officials.length) return { officials, matchLevel: 'district' };
+
+    officials = await Official.find({ department });
+    return { officials, matchLevel: officials.length ? 'department' : 'none' };
+};
+
 export const createGrievance = async (req, res) => {
     try {
         // Debug information
@@ -262,6 +371,10 @@ export const createGrievance = async (req, res) => {
         console.log('- Body:', req.body);
         console.log('- Files:', req.files);
         console.log('- User:', req.user);
+
+        if (req.user.role !== 'petitioner') {
+            return res.status(403).json({ error: 'Only petitioners can submit grievances' });
+        }
 
         const {
             title,
@@ -305,18 +418,29 @@ export const createGrievance = async (req, res) => {
             });
         }
 
+        if (title.trim().length < 5 || description.trim().length < 10) {
+            return res.status(400).json({
+                error: 'Title must be at least 5 characters and description at least 10 characters'
+            });
+        }
+
         // Find matching officials based on department, taluk, district, and division
-        const matchingOfficials = await Official.find({
-            department,
-            taluk,
-            district,
-            division
+        const { officials: matchingOfficials, matchLevel } = await findOfficialsForJurisdiction({
+            department, taluk, district, division
         });
 
         if (!matchingOfficials.length) {
             return res.status(404).json({
-                error: 'No officials found in the specified taluk, district, and division'
+                error: `No ${department} officials are registered yet. Please try again later.`
             });
+        }
+
+        // Automatic priority classification (Gemini or local keyword analysis)
+        const priorityResult = await determinePriority({ title, description, department });
+
+        let parsedCoordinates = coordinates;
+        if (typeof coordinates === 'string') {
+            try { parsedCoordinates = JSON.parse(coordinates); } catch { parsedCoordinates = undefined; }
         }
 
         // Create grievance data object
@@ -328,20 +452,20 @@ export const createGrievance = async (req, res) => {
             taluk: taluk.trim(),
             district: district.trim(),
             division: division.trim(),
-            coordinates: coordinates || null,
+            ...(parsedCoordinates?.latitude && parsedCoordinates?.longitude && { coordinates: parsedCoordinates }),
             petitioner: req.user.id,
             assignedOfficials: matchingOfficials.map(official => official._id),
             status: 'pending',
             portal_type: 'GRS',
-            priority: 'Medium', // Default priority
-            priorityExplanation: 'Initial priority set to Medium',
-            impactAssessment: 'Impact assessment pending',
-            recommendedResponseTime: 'Standard response time',
+            priority: priorityResult.priority,
+            priorityExplanation: priorityResult.priorityExplanation,
+            impactAssessment: priorityResult.impactAssessment,
+            recommendedResponseTime: priorityResult.recommendedResponseTime,
             statusHistory: [{
                 status: 'pending',
                 updatedBy: req.user.id,
                 updatedByType: 'petitioner',
-                comment: 'Grievance submitted'
+                comment: `Grievance submitted (priority ${priorityResult.priority}, routed at ${matchLevel} level)`
             }]
         };
 
@@ -377,7 +501,8 @@ export const createGrievance = async (req, res) => {
 
         res.status(201).json({
             message: 'Grievance created successfully',
-            grievance
+            grievance,
+            routing: { matchLevel, officials: matchingOfficials.length }
         });
     } catch (error) {
         console.error('Error creating grievance:', error);
@@ -481,7 +606,7 @@ export const getDepartmentGrievances = async (req, res) => {
         // Get grievances with all necessary fields
         const grievances = await Grievance.find(query)
             .select('petitionId title description department location status createdAt updatedAt assignedTo assignedOfficials resolutionDocument originalDocument attachments priority')
-            .populate('petitioner', 'name email')
+            .populate('petitioner', 'firstName lastName email phone')
             .populate('assignedTo', 'firstName lastName email')
             .sort({ createdAt: -1 });
 
@@ -689,8 +814,13 @@ export const updateGrievanceStatus = async (req, res) => {
             return res.status(404).json({ error: 'Grievance not found' });
         }
 
-        if (grievance.assignedTo.toString() !== officialId) {
+        if (grievance.assignedTo?.toString() !== officialId) {
             return res.status(403).json({ error: 'Not authorized to update this grievance' });
+        }
+
+        const allowedStatuses = ['pending', 'assigned', 'in-progress', 'resolved', 'rejected'];
+        if (!allowedStatuses.includes(status)) {
+            return res.status(400).json({ error: `Status must be one of: ${allowedStatuses.join(', ')}` });
         }
 
         // Update grievance
@@ -698,8 +828,8 @@ export const updateGrievanceStatus = async (req, res) => {
         grievance.statusHistory.push({
             status,
             updatedBy: officialId,
-            updatedByType: 'Official',
-            comment
+            updatedByType: 'official',
+            comment: comment || `Status changed to ${status}`
         });
 
         await grievance.save();
@@ -719,7 +849,7 @@ export const getGrievanceStatus = async (req, res) => {
     try {
         const { id } = req.params;
         const grievance = await Grievance.findById(id)
-            .populate('petitioner', 'name email')
+            .populate('petitioner', 'firstName lastName email phone')
             .populate('assignedTo', 'firstName lastName email');
 
         if (!grievance) {
@@ -756,9 +886,10 @@ export const getUserGrievances = async (req, res) => {
 
         console.log('Found grievances:', grievances.length);
 
+        const now = new Date();
         res.json({
             success: true,
-            grievances
+            grievances: grievances.map((g) => withEngine(g, now))
         });
     } catch (error) {
         console.error('Error fetching user grievances:', error);
@@ -777,7 +908,7 @@ export const getChatMessages = async (req, res) => {
         const userId = req.user.id;
 
         const grievance = await Grievance.findById(id)
-            .populate('petitioner', 'name email')
+            .populate('petitioner', 'firstName lastName email phone')
             .populate('assignedTo', 'firstName lastName email');
 
         if (!grievance) {
@@ -789,7 +920,8 @@ export const getChatMessages = async (req, res) => {
             return res.status(403).json({ error: 'Not authorized to view chat messages' });
         }
 
-        if (req.user.role === 'petitioner' && grievance.petitioner.toString() !== userId) {
+        const petitionerId = (grievance.petitioner?._id || grievance.petitioner)?.toString();
+        if (req.user.role === 'petitioner' && petitionerId !== userId) {
             return res.status(403).json({ error: 'Not authorized to view chat messages' });
         }
 
@@ -817,6 +949,13 @@ export const sendChatMessage = async (req, res) => {
         const userId = req.user.id;
         const userRole = req.user.role;
 
+        if (!message || !String(message).trim()) {
+            return res.status(400).json({ error: 'Message cannot be empty' });
+        }
+        if (!['official', 'petitioner'].includes(userRole)) {
+            return res.status(403).json({ error: 'Only the petitioner and assigned official can chat' });
+        }
+
         const grievance = await Grievance.findById(id);
         if (!grievance) {
             return res.status(404).json({ error: 'Grievance not found' });
@@ -835,7 +974,7 @@ export const sendChatMessage = async (req, res) => {
         grievance.chatMessages.push({
             sender: userId,
             senderType: userRole === 'official' ? 'Official' : 'Petitioner',
-            message
+            message: String(message).trim().slice(0, 2000)
         });
 
         await grievance.save();
@@ -890,7 +1029,7 @@ export const uploadResolutionDocument = async (req, res) => {
 
         // Check if official is authorized (either assigned directly or in assignedOfficials array)
         const isDirectlyAssigned = grievance.assignedTo && grievance.assignedTo.toString() === officialId;
-        const isInAssignedOfficials = grievance.assignedOfficials && grievance.assignedOfficials.includes(officialId);
+        const isInAssignedOfficials = (grievance.assignedOfficials || []).some(o => o.toString() === officialId);
         const isAuthorized = isDirectlyAssigned || isInAssignedOfficials;
 
         console.log('Authorization check:', {
@@ -1018,7 +1157,7 @@ export const getOfficialFeedback = async (req, res) => {
             assignedTo: id,
             'feedback': { $exists: true }
         })
-            .populate('petitioner', 'name email')
+            .populate('petitioner', 'firstName lastName email phone')
             .select('title feedback resolutionDocument');
 
         res.json({
@@ -1047,15 +1186,23 @@ export const resolveGrievance = async (req, res) => {
             return res.status(404).json({ error: 'Grievance not found' });
         }
 
-        if (grievance.assignedTo.toString() !== officialId) {
+        if (grievance.assignedTo?.toString() !== officialId) {
             return res.status(403).json({ error: 'Not authorized to resolve this grievance' });
+        }
+
+        // Uploading the resolution document already marks the grievance resolved;
+        // in that case just record the resolution note.
+        if (grievance.status === 'resolved' && grievance.resolutionDocument?.path) {
+            grievance.resolution = { text: resolution || 'Resolved', date: new Date() };
+            await grievance.save();
+            return res.json({ message: 'Grievance resolved successfully', grievance });
         }
 
         if (grievance.status !== 'in-progress') {
             return res.status(400).json({ error: 'Grievance must be in progress to be resolved' });
         }
 
-        if (!grievance.resolutionDocument) {
+        if (!grievance.resolutionDocument?.path) {
             return res.status(400).json({ error: 'Resolution document must be uploaded before marking as resolved' });
         }
 
@@ -1097,7 +1244,7 @@ export const startProgress = async (req, res) => {
             return res.status(404).json({ error: 'Grievance not found' });
         }
 
-        if (grievance.assignedTo.toString() !== officialId) {
+        if (grievance.assignedTo?.toString() !== officialId) {
             return res.status(403).json({ error: 'Not authorized to update this grievance' });
         }
 
@@ -1273,7 +1420,10 @@ export const uploadDocumentAndCreateGrievance = async (req, res) => {
             taluk,
             division,
             district,
-            priority: 'Medium'
+            priority: 'Medium',
+            priorityExplanation: 'Document grievance - priority to be confirmed by the official',
+            impactAssessment: 'Impact assessment pending document review',
+            recommendedResponseTime: '3-5 working days'
         });
 
         await grievance.save();
@@ -1297,12 +1447,14 @@ export const uploadDocumentAndCreateGrievance = async (req, res) => {
             assignedOfficials: matchingOfficials.map(o => ({
                 id: o._id,
                 name: `${o.firstName} ${o.lastName}`,
-                distance: calculateDistance(
-                    parsedCoordinates.latitude,
-                    parsedCoordinates.longitude,
-                    o.officeCoordinates.latitude,
-                    o.officeCoordinates.longitude
-                )
+                distance: (parsedCoordinates?.latitude && o.officeCoordinates?.latitude)
+                    ? calculateDistance(
+                        parsedCoordinates.latitude,
+                        parsedCoordinates.longitude,
+                        o.officeCoordinates.latitude,
+                        o.officeCoordinates.longitude
+                    )
+                    : null
             }))
         });
     } catch (error) {
@@ -1352,10 +1504,24 @@ async function getCoordinatesFromLocation(location) {
 export const escalateGrievance = async (req, res) => {
     try {
         const { id } = req.params;
+        const { escalationReason } = req.body || {};
         const grievance = await Grievance.findById(id);
 
         if (!grievance) {
-            return res.status(404).json({ message: 'Grievance not found' });
+            return res.status(404).json({ error: 'Grievance not found' });
+        }
+
+        if (req.user.role !== 'petitioner' || grievance.petitioner.toString() !== req.user.id) {
+            return res.status(403).json({ error: 'Only the petitioner who filed this grievance can escalate it' });
+        }
+        if (grievance.status === 'resolved') {
+            return res.status(400).json({ error: 'Resolved grievances cannot be escalated' });
+        }
+        if (grievance.isEscalated && grievance.escalationStatus === 'Pending') {
+            return res.status(400).json({ error: 'This grievance is already escalated and awaiting admin response' });
+        }
+        if (!escalationReason || !escalationReason.trim()) {
+            return res.status(400).json({ error: 'Please provide a reason for escalation' });
         }
 
         // Find all admin users
@@ -1375,13 +1541,17 @@ export const escalateGrievance = async (req, res) => {
         // Update grievance - keep the current status but mark as escalated
         grievance.isEscalated = true;
         grievance.escalatedAt = new Date();
+        grievance.escalatedBy = req.user.id;
+        grievance.escalationReason = escalationReason.trim();
+        grievance.escalationStatus = 'Pending';
+        grievance.escalationResponse = undefined;
 
         // Add to status history with the current status
         grievance.statusHistory.push({
             status: grievance.status, // Use the current status
-            updatedBy: req.user ? req.user.id : 'system',
-            updatedByType: req.user ? req.user.role : 'system',
-            comment: 'Grievance escalated to admin'
+            updatedBy: req.user.id,
+            updatedByType: 'petitioner',
+            comment: `Grievance escalated to admin: ${escalationReason.trim()}`
         });
 
         // Add timeline stage for escalation
@@ -1399,7 +1569,7 @@ export const escalateGrievance = async (req, res) => {
         });
     } catch (error) {
         console.error('Error escalating grievance:', error);
-        res.status(500).json({ message: 'Error escalating grievance' });
+        res.status(500).json({ error: 'Error escalating grievance' });
     }
 };
 
@@ -1411,8 +1581,9 @@ export const getEscalatedGrievances = async (req, res) => {
             .populate('assignedTo', 'firstName lastName email')
             .sort({ escalatedAt: -1 });
 
+        const now = new Date();
         res.status(200).json({
-            grievances: escalatedGrievances
+            grievances: escalatedGrievances.map((g) => withEngine(g, now))
         });
     } catch (error) {
         console.error('Error getting escalated grievances:', error);
@@ -1423,165 +1594,64 @@ export const getEscalatedGrievances = async (req, res) => {
     }
 };
 
-// Check for eligible escalations (cron job)
+// Daily check: run every open grievance through the escalation engine, flag the
+// ones a rule has caught and notify the grievance cell once per grievance.
 export const checkEligibleEscalations = async () => {
     try {
-        const twoDaysAgo = new Date();
-        twoDaysAgo.setHours(twoDaysAgo.getHours() - 48);
-
-        const sevenDaysAgo = new Date();
-        sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
-
-        console.log('Starting escalation check...');
-
-        // Get all unresolved and non-escalated grievances
-        const allGrievances = await Grievance.find({
+        const now = new Date();
+        const candidates = await Grievance.find({
             isEscalated: false,
+            escalationEligible: { $ne: true },
             status: { $ne: 'resolved' }
-        }).populate('assignedTo').lean();
+        }).lean();
 
-        console.log(`Found ${allGrievances.length} unresolved grievances to check`);
+        const flagged = candidates
+            .map((grievance) => ({ grievance, verdict: evaluateEscalation(grievance, now) }))
+            .filter(({ verdict }) => verdict.eligible);
 
-        // Filter grievances that need escalation
-        const eligibleGrievances = allGrievances.filter(grievance => {
-            // 1. High priority cases not resolved within 48 hours
-            if (grievance.priority === 'High' &&
-                new Date(grievance.createdAt) < twoDaysAgo) {
-                console.log(`Grievance ${grievance._id} eligible: High priority not resolved within 48 hours`);
-                return true;
-            }
+        console.log(`Escalation engine: ${flagged.length} of ${candidates.length} open grievances flagged`);
 
-            // 2. Stuck in pending or assigned status for more than 7 days
-            if (['pending', 'assigned'].includes(grievance.status) &&
-                new Date(grievance.createdAt) < sevenDaysAgo) {
-                console.log(`Grievance ${grievance._id} eligible: Stuck in ${grievance.status} status for over 7 days`);
-                return true;
-            }
-
-            // 3. In-progress with no milestone updates after 50% timeline
-            if (grievance.status === 'in-progress' &&
-                grievance.resourceManagement &&
-                grievance.resourceManagement.startDate &&
-                grievance.resourceManagement.endDate) {
-
-                const startDate = new Date(grievance.resourceManagement.startDate);
-                const endDate = new Date(grievance.resourceManagement.endDate);
-                const now = new Date();
-
-                // Calculate timeline progress
-                const totalDuration = endDate.getTime() - startDate.getTime();
-                const elapsedTime = now.getTime() - startDate.getTime();
-                const progressPercentage = (elapsedTime / totalDuration) * 100;
-
-                // If we're past 50% of the timeline
-                if (progressPercentage >= 50) {
-                    const midPoint = new Date(startDate.getTime() + totalDuration / 2);
-
-                    // Get the latest milestone update after the start date
-                    const latestUpdate = grievance.timelineStages && grievance.timelineStages.length > 0 ?
-                        grievance.timelineStages
-                            .filter(stage => new Date(stage.date) > startDate)
-                            .sort((a, b) => new Date(b.date) - new Date(a.date))[0]
-                        : null;
-
-                    // Check if no updates after midpoint
-                    if (!latestUpdate || new Date(latestUpdate.date) < midPoint) {
-                        console.log(`Grievance ${grievance._id} eligible: No milestone updates after 50% timeline (${progressPercentage.toFixed(1)}% elapsed)`);
-                        return true;
-                    }
-                }
-            }
-
-            return false;
-        });
-
-        console.log(`Found ${eligibleGrievances.length} grievances eligible for escalation`);
-
-        // Find all admin users
         const admins = await Admin.find({});
-
-        // Mark eligible grievances and notify admins
-        for (const grievance of eligibleGrievances) {
-            const escalationReason = determineEscalationReason(grievance, twoDaysAgo, sevenDaysAgo);
-
-            // Update grievance
+        for (const { grievance, verdict } of flagged) {
             await Grievance.findByIdAndUpdate(grievance._id, {
-                $set: {
-                    escalationEligible: true,
-                    escalationReason,
-                    updatedAt: new Date()
-                }
+                $set: { escalationEligible: true, escalationReason: verdict.reason, updatedAt: now }
             });
-
-            // Notify all admins
             for (const admin of admins) {
                 await createNotification(
                     admin._id,
                     'Admin',
                     'ESCALATION',
-                    `A case has been automatically escalated due to: ${escalationReason}. Grievance ID: ${grievance._id}`,
+                    `Grievance ${grievance.petitionId} was flagged by the escalation engine: ${verdict.reason}`,
                     grievance._id
                 );
             }
-
-            console.log('Marked grievance for escalation:', {
-                grievanceId: grievance._id,
-                reason: escalationReason
-            });
         }
 
-        return eligibleGrievances.length;
+        return flagged.length;
     } catch (error) {
         console.error('Error checking for eligible escalations:', error);
         return 0;
     }
 };
 
-// Helper function to determine escalation reason
-function determineEscalationReason(grievance, twoDaysAgo, sevenDaysAgo) {
-    const reasons = [];
-
-    // Check high priority not resolved within 48 hours
-    if (grievance.priority === 'High' && new Date(grievance.createdAt) < twoDaysAgo) {
-        reasons.push('High priority grievance not resolved within 48 hours');
-    }
-
-    // Check stuck in pending or assigned status
-    if (['pending', 'assigned'].includes(grievance.status) &&
-        new Date(grievance.createdAt) < sevenDaysAgo) {
-        reasons.push(`Grievance stuck in ${grievance.status} status for over 7 days`);
-    }
-
-    // Check for missing milestone updates in in-progress state
-    if (grievance.status === 'in-progress' &&
-        grievance.resourceManagement &&
-        grievance.resourceManagement.startDate &&
-        grievance.resourceManagement.endDate) {
-
-        const startDate = new Date(grievance.resourceManagement.startDate);
-        const endDate = new Date(grievance.resourceManagement.endDate);
+// Grievances the engine has caught that nobody has escalated yet (for admin).
+export const getEngineFlaggedGrievances = async (req, res) => {
+    try {
         const now = new Date();
-
-        const totalDuration = endDate.getTime() - startDate.getTime();
-        const elapsedTime = now.getTime() - startDate.getTime();
-        const progressPercentage = (elapsedTime / totalDuration) * 100;
-
-        if (progressPercentage >= 50) {
-            const midPoint = new Date(startDate.getTime() + totalDuration / 2);
-            const latestUpdate = grievance.timelineStages && grievance.timelineStages.length > 0 ?
-                grievance.timelineStages
-                    .filter(stage => new Date(stage.date) > startDate)
-                    .sort((a, b) => new Date(b.date) - new Date(a.date))[0]
-                : null;
-
-            if (!latestUpdate || new Date(latestUpdate.date) < midPoint) {
-                reasons.push(`No milestone updates after ${progressPercentage.toFixed(1)}% of timeline completion in in-progress state`);
-            }
-        }
+        const open = await Grievance.find({ isEscalated: false, status: { $ne: 'resolved' } })
+            .populate('petitioner', 'firstName lastName email')
+            .populate('assignedTo', 'firstName lastName email')
+            .lean();
+        const grievances = open
+            .map((g) => withEngine(g, now))
+            .filter((g) => g.engine.eligible)
+            .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+        res.json({ grievances });
+    } catch (error) {
+        console.error('Error getting engine-flagged grievances:', error);
+        res.status(500).json({ error: 'Failed to get flagged grievances' });
     }
-
-    return reasons.join('; ');
-}
+};
 
 // Analyze priority using Gemini AI
 export const analyzePriorityWithGemini = async (req, res) => {
@@ -1592,93 +1662,8 @@ export const analyzePriorityWithGemini = async (req, res) => {
             return res.status(400).json({ error: 'Title, description, and department are required' });
         }
 
-        // Initialize Gemini AI with error handling
-        let priority = 'Medium';
-        let priorityExplanation = 'Priority determined based on grievance content';
-        let impactAssessment = 'Impact assessment pending';
-        let recommendedResponseTime = 'Standard response time';
-
-        try {
-            if (!process.env.GEMINI_API_KEY) {
-                console.error('GEMINI_API_KEY is not set in environment variables');
-                throw new Error('GEMINI_API_KEY is not configured');
-            }
-
-            const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-            const model = genAI.getGenerativeModel({
-                model: "gemini-2.0-flash",
-                generationConfig: {
-                    temperature: 0.7,
-                    topK: 40,
-                    topP: 0.95,
-                    maxOutputTokens: 1024,
-                }
-            });
-
-            const prompt = {
-                contents: [{
-                    parts: [{
-                        text: `
-                            Analyze the following grievance details and determine its priority level:
-                            
-                            Title: ${title}
-                            Description: ${description}
-                            Department: ${department}
-                            
-                            Please analyze the severity, urgency, and impact of this grievance.
-                            Consider factors like public safety, service disruption, and time sensitivity.
-                            
-                            Respond in this exact format:
-                            PRIORITY: [High/Medium/Low]
-                            PRIORITY_EXPLANATION: [Brief explanation]
-                            IMPACT_ASSESSMENT: [Impact analysis]
-                            RECOMMENDED_RESPONSE_TIME: [Timeframe]
-                        `
-                    }]
-                }]
-            };
-
-            try {
-                const result = await model.generateContent(prompt);
-                const response = await result.response;
-                const priorityResponse = response.text();
-
-                // Extract priority information with better error handling
-                const priorityMatch = priorityResponse.match(/PRIORITY:\s*([^\n]+)/i);
-                const priorityExplanationMatch = priorityResponse.match(/PRIORITY_EXPLANATION:\s*([^\n]+)/i);
-                const impactAssessmentMatch = priorityResponse.match(/IMPACT_ASSESSMENT:\s*([^\n]+)/i);
-                const recommendedResponseTimeMatch = priorityResponse.match(/RECOMMENDED_RESPONSE_TIME:\s*([^\n]+)/i);
-
-                if (priorityMatch) priority = priorityMatch[1].trim();
-                if (priorityExplanationMatch) priorityExplanation = priorityExplanationMatch[1].trim();
-                if (impactAssessmentMatch) impactAssessment = impactAssessmentMatch[1].trim();
-                if (recommendedResponseTimeMatch) recommendedResponseTime = recommendedResponseTimeMatch[1].trim();
-
-            } catch (aiError) {
-                console.error('Error in Gemini content generation:', aiError);
-                // Fallback to local priority analysis if Gemini fails
-                const localResult = analyzePriorityLocally({ title, description, department });
-                priority = localResult.priority;
-                priorityExplanation = localResult.explanation;
-                impactAssessment = localResult.impactAssessment;
-                recommendedResponseTime = localResult.recommendedResponseTime;
-            }
-        } catch (error) {
-            console.error('Error in Gemini initialization:', error);
-            // Fallback to local priority analysis
-            const localResult = analyzePriorityLocally({ title, description, department });
-            priority = localResult.priority;
-            priorityExplanation = localResult.explanation;
-            impactAssessment = localResult.impactAssessment;
-            recommendedResponseTime = localResult.recommendedResponseTime;
-        }
-
-        res.status(200).json({
-            priority,
-            priorityExplanation,
-            impactAssessment,
-            recommendedResponseTime
-        });
+        const result = await determinePriority({ title, description, department });
+        res.status(200).json(result);
     } catch (error) {
         console.error('Error analyzing priority:', error);
         res.status(500).json({
@@ -1793,3 +1778,117 @@ function calculateTextSimilarity(text1, text2) {
     // Calculate cosine similarity
     return cosineSimilarity(vec1, vec2);
 }
+
+
+// Plan a work timeline (start/end + milestones). Stored as timeline stages so
+// the petitioner sees them in the tracking view.
+export const submitWorkTimeline = async (req, res) => {
+    try {
+        const { startDate, endDate, milestones = [] } = req.body;
+        if (!startDate || !endDate) {
+            return res.status(400).json({ error: 'Start date and end date are required' });
+        }
+        if (new Date(endDate) < new Date(startDate)) {
+            return res.status(400).json({ error: 'End date cannot be before start date' });
+        }
+        const grievance = await findGrievanceByAnyId(req.params.id);
+        if (!grievance) return res.status(404).json({ error: 'Grievance not found' });
+        if (req.user.role === 'official' && req.user.department && grievance.department !== req.user.department) {
+            return res.status(403).json({ error: 'This grievance belongs to another department' });
+        }
+
+        const fmt = (d) => new Date(d).toLocaleDateString('en-IN');
+        grievance.timelineStages.push({
+            stageName: 'Investigation',
+            date: new Date(startDate),
+            description: `Work planned from ${fmt(startDate)} to ${fmt(endDate)}`
+        });
+        for (const m of milestones.filter((m) => m && m.description && m.date)) {
+            grievance.timelineStages.push({
+                stageName: 'Investigation',
+                date: new Date(m.date),
+                description: String(m.description).slice(0, 500)
+            });
+        }
+        await grievance.save();
+
+        await Notification.create({
+            recipient: grievance.petitioner,
+            recipientType: 'Petitioner',
+            type: 'TIMELINE_UPDATE',
+            message: `A work timeline (${fmt(startDate)} - ${fmt(endDate)}) was added to grievance ${grievance.petitionId}.`,
+            grievanceId: grievance._id
+        }).catch((e) => console.warn('Timeline notification failed:', e.message));
+
+        res.json({ message: 'Timeline saved', timelineStages: grievance.timelineStages });
+    } catch (error) {
+        console.error('Error saving work timeline:', error);
+        res.status(500).json({ error: 'Failed to save timeline', details: error.message });
+    }
+};
+
+// Assign a grievance to another official of the same department
+export const assignGrievance = async (req, res) => {
+    try {
+        const { assignedTo } = req.body;
+        if (!assignedTo || !mongoose.Types.ObjectId.isValid(assignedTo)) {
+            return res.status(400).json({ error: 'Select an official to assign' });
+        }
+        const grievance = await findGrievanceByAnyId(req.params.id);
+        if (!grievance) return res.status(404).json({ error: 'Grievance not found' });
+
+        const official = await Official.findById(assignedTo);
+        if (!official || official.department !== grievance.department) {
+            return res.status(400).json({ error: 'Official must belong to the grievance department' });
+        }
+
+        grievance.assignedTo = official._id;
+        if (!grievance.assignedOfficials.some((o) => String(o) === String(official._id))) {
+            grievance.assignedOfficials.push(official._id);
+        }
+        if (grievance.status === 'pending') grievance.status = 'assigned';
+        grievance.statusHistory.push({
+            status: grievance.status,
+            updatedBy: req.user.id,
+            updatedByType: req.user.role === 'admin' ? 'admin' : 'official',
+            comment: `Assigned to ${official.firstName} ${official.lastName}`
+        });
+        grievance.timelineStages.push({
+            stageName: 'Reassigned',
+            date: new Date(),
+            description: `Assigned to ${official.firstName} ${official.lastName} (${official.designation || official.department})`
+        });
+        await grievance.save();
+
+        await Notification.create({
+            recipient: official._id,
+            recipientType: 'Official',
+            type: 'REASSIGNMENT',
+            message: `Grievance ${grievance.petitionId} "${grievance.title}" was assigned to you.`,
+            grievanceId: grievance._id
+        }).catch((e) => console.warn('Assignment notification failed:', e.message));
+
+        res.json({ message: 'Grievance assigned', grievance });
+    } catch (error) {
+        console.error('Error assigning grievance:', error);
+        res.status(500).json({ error: 'Failed to assign grievance', details: error.message });
+    }
+};
+
+// Officials of the caller's department (for the assign dropdown)
+export const listDepartmentOfficials = async (req, res) => {
+    try {
+        const filter = req.user.department ? { department: req.user.department } : {};
+        const officials = await Official.find(filter).select('firstName lastName designation taluk department').lean();
+        res.json(
+            officials.map((o) => ({
+                _id: o._id,
+                name: `${o.firstName} ${o.lastName}${o.taluk ? ` (${o.taluk})` : ''}`,
+                designation: o.designation,
+                department: o.department
+            }))
+        );
+    } catch (error) {
+        res.status(500).json({ error: 'Failed to fetch officials', details: error.message });
+    }
+};

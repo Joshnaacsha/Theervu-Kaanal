@@ -1,4 +1,5 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useMemo, useState, useRef } from 'react';
+import { useT } from '../i18n/LanguageContext';
 import { StreamChat } from 'stream-chat';
 import {
     Chat,
@@ -8,9 +9,11 @@ import {
     MessageInput,
     Window,
     Thread,
+    Streami18n,
 } from 'stream-chat-react';
 import 'stream-chat-react/dist/css/v2/index.css';
 import { useAuth } from '../context/AuthContext';
+import { API_BASE } from '../config';
 
 // Create a shared StreamChat instance
 const STREAM_API_KEY = 'pnn5rnnuzvzq';
@@ -26,10 +29,12 @@ const getChatClient = () => {
 
 const ChatComponent = ({ grievanceId, petitionerId, officialId }) => {
     const { user } = useAuth();
+    const { t, lang } = useT();
+    // Stream ships Hindi but not Tamil; Tamil keeps Stream's English labels.
+    const chatI18n = useMemo(() => new Streami18n({ language: lang === 'hi' ? 'hi' : 'en' }), [lang]);
     const [channel, setChannel] = useState(null);
     const [error, setError] = useState(null);
     const [loading, setLoading] = useState(true);
-    const [connected, setConnected] = useState(false);
     const clientRef = useRef(null);
     const channelIdRef = useRef(null);
     const initializedRef = useRef(false);
@@ -43,12 +48,10 @@ const ChatComponent = ({ grievanceId, petitionerId, officialId }) => {
             if (clientRef.current && clientRef.current.userID) {
                 console.log('Disconnecting user from chat client');
                 await clientRef.current.disconnectUser();
-                setConnected(false);
                 setChannel(null);
             }
         } catch (err) {
             console.error('Error disconnecting user:', err);
-            setConnected(false);
             // Reset client reference if disconnect failed
             clientRef.current = null;
         }
@@ -89,6 +92,7 @@ const ChatComponent = ({ grievanceId, petitionerId, officialId }) => {
         return () => {
             disconnectClient();
         };
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- reconnect only when the chat participants change
     }, [grievanceId, petitionerId, officialId]);
 
     const initChat = async () => {
@@ -148,7 +152,7 @@ const ChatComponent = ({ grievanceId, petitionerId, officialId }) => {
             }
 
             // Get token from backend
-            const tokenResponse = await fetch('https://theervu-kaanal.onrender.com/api/chat/token', {
+            const tokenResponse = await fetch(`${API_BASE}/api/chat/token`, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
@@ -185,7 +189,6 @@ const ChatComponent = ({ grievanceId, petitionerId, officialId }) => {
                 tokenData.token
             );
 
-            setConnected(true);
             console.log('Connected user to Stream Chat');
 
             // Create or join channel
@@ -219,7 +222,6 @@ const ChatComponent = ({ grievanceId, petitionerId, officialId }) => {
         } catch (error) {
             console.error('Error in chat initialization:', error);
             setError(error.message);
-            setConnected(false);
         } finally {
             setLoading(false);
         }
@@ -228,7 +230,7 @@ const ChatComponent = ({ grievanceId, petitionerId, officialId }) => {
     if (error) {
         return (
             <div className="text-red-500 p-4">
-                <h4>Chat Error:</h4>
+                <h4>{t('chat.error')}</h4>
                 <p>{error}</p>
                 <button
                     onClick={() => {
@@ -241,7 +243,7 @@ const ChatComponent = ({ grievanceId, petitionerId, officialId }) => {
                     }}
                     className="mt-2 px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600"
                 >
-                    Retry
+                    {t('common.retry')}
                 </button>
             </div>
         );
@@ -252,7 +254,7 @@ const ChatComponent = ({ grievanceId, petitionerId, officialId }) => {
             <div className="flex items-center justify-center h-[600px]">
                 <div className="text-center">
                     <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-500 mx-auto"></div>
-                    <p className="mt-4">Initializing chat...</p>
+                    <p className="mt-4">{t('chat.starting')}</p>
                 </div>
             </div>
         );
@@ -261,7 +263,7 @@ const ChatComponent = ({ grievanceId, petitionerId, officialId }) => {
     if (!channel) {
         return (
             <div className="text-red-500 p-4">
-                <p>Failed to initialize chat. Please try again.</p>
+                <p>{t('chat.failed')}</p>
                 <button
                     onClick={() => {
                         setError(null);
@@ -273,7 +275,7 @@ const ChatComponent = ({ grievanceId, petitionerId, officialId }) => {
                     }}
                     className="mt-2 px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600"
                 >
-                    Retry
+                    {t('common.retry')}
                 </button>
             </div>
         );
@@ -281,7 +283,7 @@ const ChatComponent = ({ grievanceId, petitionerId, officialId }) => {
 
     return (
         <div className="h-[600px]">
-            <Chat client={clientRef.current} theme="messaging light">
+            <Chat client={clientRef.current} theme="messaging light" i18nInstance={chatI18n}>
                 <Channel channel={channel}>
                     <Window>
                         <ChannelHeader />

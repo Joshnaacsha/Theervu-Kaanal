@@ -7,11 +7,14 @@
     "@emotion/styled": "^11.11.0",
     "@mui/icons-material": "^5.15.10",
     "@mui/material": "^5.15.10",
+    "@supabase/supabase-js": "^2.78.0",
     "@testing-library/jest-dom": "^5.17.0",
     "@testing-library/react": "^13.4.0",
     "@testing-library/user-event": "^13.5.0",
     "axios": "^1.6.7",
     "bootstrap": "^5.3.5",
+    "gsap": "^3.12.5",
+    "lenis": "^1.1.13",
     "lucide-react": "^0.488.0",
     "moment": "^2.30.1",
     "react": "^18.2.0",
@@ -24,10 +27,13 @@
     "recharts": "^2.15.2",
     "stream-chat": "^8.59.0",
     "stream-chat-react": "^12.14.0",
+    "three": "^0.169.0",
     "web-vitals": "^2.1.4"
   },
   "scripts": {
+    "prestart": "node scripts/sync-engine.js",
     "start": "react-scripts start",
+    "prebuild": "node scripts/sync-engine.js",
     "build": "react-scripts build",
     "test": "react-scripts test",
     "eject": "react-scripts eject"

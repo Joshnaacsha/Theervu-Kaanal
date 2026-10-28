@@ -1,56 +1,50 @@
 import React, { useState, useEffect } from 'react';
+import { useT } from '../i18n/LanguageContext';
 import { ArrowLeft } from 'lucide-react';
 import '../styles/Timeline.css';
+import { API_BASE } from '../config';
 
 const TimelineView = ({ grievanceId, onBack }) => {
+    const { t, formatDate } = useT();
     const [timelineStages, setTimelineStages] = useState([]);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
 
     useEffect(() => {
+        // Ignore a response that arrives after grievanceId changed or the view closed.
+        let cancelled = false;
+
+        const fetchTimelineStages = async () => {
+            try {
+                const token = localStorage.getItem('token');
+                const headers = token ? { 'Authorization': `Bearer ${token}` } : {};
+
+                const response = await fetch(`${API_BASE}/api/grievances/${grievanceId}/timeline-stages`, {
+                    headers: headers
+                });
+
+                if (!response.ok) {
+                    throw new Error('Failed to fetch timeline stages');
+                }
+
+                const data = await response.json();
+                if (!cancelled) setTimelineStages(data.timelineStages);
+            } catch (error) {
+                console.error('Error fetching timeline stages:', error);
+                if (!cancelled) setError('timeline.failed');
+            } finally {
+                if (!cancelled) setLoading(false);
+            }
+        };
+
         fetchTimelineStages();
+        return () => { cancelled = true; };
     }, [grievanceId]);
 
-    const fetchTimelineStages = async () => {
-        try {
-            const token = localStorage.getItem('token');
-            const headers = token ? { 'Authorization': `Bearer ${token}` } : {};
-
-            const response = await fetch(`https://theervu-kaanal.onrender.com/api/grievances/${grievanceId}/timeline-stages`, {
-                headers: headers
-            });
-
-            if (!response.ok) {
-                throw new Error('Failed to fetch timeline stages');
-            }
-
-            const data = await response.json();
-            setTimelineStages(data.timelineStages);
-        } catch (error) {
-            console.error('Error fetching timeline stages:', error);
-            setError('Failed to load timeline stages');
-        } finally {
-            setLoading(false);
-        }
-    };
-
+    // Flat stage markers: ink for progress, red for escalation, filled for resolution.
     const getStageIcon = (stageName) => {
-        switch (stageName) {
-            case 'Grievance Filed':
-                return '📄';
-            case 'Under Review':
-                return '🔎';
-            case 'Investigation':
-                return '🕵️';
-            case 'Escalated':
-                return '⚠️';
-            case 'Reassigned':
-                return '🔄';
-            case 'Resolution':
-                return '🏁';
-            default:
-                return '📍';
-        }
+        const kind = stageName === 'Escalated' ? 'escalated' : stageName === 'Resolution' ? 'done' : 'step';
+        return <span className={`timeline-dot timeline-dot--${kind}`} aria-hidden="true" />;
     };
 
     // Define the logical order of stages
@@ -87,8 +81,8 @@ const TimelineView = ({ grievanceId, onBack }) => {
         return new Date(a.date) - new Date(b.date);
     });
 
-    if (loading) return <div>Loading timeline...</div>;
-    if (error) return <div className="error">{error}</div>;
+    if (loading) return <div className="timeline-container text-muted">{t('timeline.loading')}</div>;
+    if (error) return <div className="error">{t(error)}</div>;
 
     return (
         <div className="timeline-container">
@@ -97,25 +91,22 @@ const TimelineView = ({ grievanceId, onBack }) => {
                     type="button"
                     className="btn btn-link text-dark me-3"
                     onClick={onBack}
+                    aria-label={t('common.back')}
                 >
                     <ArrowLeft size={24} />
                 </button>
-                <h3 className="mb-0">Grievance Timeline</h3>
+                <h3 className="mb-0">{t('timeline.title')}</h3>
             </div>
             <div className="timeline">
                 {sortedStages.map((stage, index) => (
-                    <div key={index} className="timeline-item">
+                    <div key={index} className={`timeline-item ${stage.stageName === 'Escalated' ? 'is-escalated' : ''}`} style={{ '--i': index }}>
                         <div className="timeline-icon">
                             {getStageIcon(stage.stageName)}
                         </div>
                         <div className="timeline-content">
-                            <h4>{stage.stageName}</h4>
+                            <h4>{t(`stage.byName.${stage.stageName}`)}</h4>
                             <p className="date">
-                                {new Date(stage.date).toLocaleDateString('en-IN', {
-                                    day: 'numeric',
-                                    month: 'short',
-                                    year: 'numeric'
-                                })}
+                                {formatDate(stage.date)}
                             </p>
                             <p className="description">{stage.description}</p>
                         </div>

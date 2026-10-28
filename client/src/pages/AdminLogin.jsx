@@ -1,22 +1,13 @@
 import React, { useState } from "react";
-import { useNavigate, Link } from "react-router-dom";
-import Footer from "../shared/Footer";
-import NavBar from "../components/NavBar";
-import { Shield, ArrowLeft } from "lucide-react";
+import { useT } from '../i18n/LanguageContext';
+import { Link } from "react-router-dom";
+import AuthShell from "../components/AuthShell";
+import { ArrowRight } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
-import { getRedirectPath } from "../utils/authUtils";
-
-// Dummy admin user for testing
-const adminUser = {
-    adminId: "admin001",
-    email: "admin@example.com",
-    password: "admin123",
-    role: "admin",
-};
 
 const AdminLogin = () => {
-    const navigate = useNavigate();
     const { login } = useAuth();
+    const { t } = useT();
     const [formData, setFormData] = useState({ adminId: "", email: "", password: "" });
     const [errors, setErrors] = useState({});
     const [serverError, setServerError] = useState("");
@@ -34,20 +25,20 @@ const AdminLogin = () => {
         let formIsValid = true;
 
         if (!formData.adminId.trim()) {
-            tempErrors.adminId = "Admin ID is required";
+            tempErrors.adminId = "validation.adminIdRequired";
             formIsValid = false;
         }
 
         if (!formData.email.trim()) {
-            tempErrors.email = "Email is required";
+            tempErrors.email = "validation.emailRequired";
             formIsValid = false;
         } else if (!/\S+@\S+\.\S+/.test(formData.email)) {
-            tempErrors.email = "Invalid email format";
+            tempErrors.email = "validation.emailInvalid";
             formIsValid = false;
         }
 
         if (!formData.password) {
-            tempErrors.password = "Password is required";
+            tempErrors.password = "validation.passwordRequired";
             formIsValid = false;
         }
 
@@ -63,93 +54,66 @@ const AdminLogin = () => {
             // Use the AuthContext login function directly
             await login(formData.email, formData.password, null, null, formData.adminId);
         } catch (error) {
-            setServerError(error.message || "Login failed");
+            setServerError(error.message || t('common.loginFailed'));
         }
     };
 
     return (
-        <>
-            <NavBar />
-            <div className="container py-4">
-                <div className="d-flex align-items-center mb-4">
-                    <Link to="/login" className="btn btn-outline-danger me-3">
-                        <ArrowLeft size={18} className="me-1" /> Back
-                    </Link>
-                    <h2 className="mb-0">Admin Login</h2>
+        <AuthShell
+            role={t('login.admin.role')}
+            title={t('login.admin.title')}
+            lede={t('login.admin.lede')}
+            back="/login"
+            backLabel={t('login.allOptions')}
+            accentThread={5}
+        >
+            {serverError && <div className="alert alert-danger" role="alert">{serverError}</div>}
+            <form onSubmit={handleSubmit} noValidate>
+                <div className="mb-3">
+                    <label htmlFor="adminId" className="form-label">{t('form.adminId')}</label>
+                    <input
+                        type="text"
+                        className={`form-control ${errors.adminId ? "is-invalid" : ""}`}
+                        id="adminId"
+                        name="adminId"
+                        value={formData.adminId}
+                        onChange={handleChange}
+                        autoComplete="username"
+                    />
+                    {errors.adminId && <div className="invalid-feedback">{t(errors.adminId)}</div>}
                 </div>
-
-                <div className="card shadow-sm">
-                    <div className="card-body">
-                        <div className="row mb-4 justify-content-center">
-                            <div className="col-md-6">
-                                <div className="text-center mb-4">
-                                    <div className="bg-danger d-inline-flex align-items-center justify-content-center rounded-circle mb-3" style={{ width: "80px", height: "80px" }}>
-                                        <Shield size={40} className="text-white" />
-                                    </div>
-                                    <h4>Admin Access</h4>
-                                    <p className="text-muted">Enter your credentials to access the admin panel</p>
-                                </div>
-
-                                {serverError && <div className="alert alert-danger">{serverError}</div>}
-
-                                <form onSubmit={handleSubmit}>
-                                    <div className="mb-3">
-                                        <label htmlFor="adminId" className="form-label">Admin ID*</label>
-                                        <input
-                                            type="text"
-                                            className={`form-control ${errors.adminId ? "is-invalid" : ""}`}
-                                            id="adminId"
-                                            name="adminId"
-                                            value={formData.adminId}
-                                            onChange={handleChange}
-                                            placeholder="Enter your Admin ID"
-                                        />
-                                        {errors.adminId && <div className="invalid-feedback">{errors.adminId}</div>}
-                                    </div>
-
-                                    <div className="mb-3">
-                                        <label htmlFor="email" className="form-label">Email*</label>
-                                        <input
-                                            type="email"
-                                            className={`form-control ${errors.email ? "is-invalid" : ""}`}
-                                            id="email"
-                                            name="email"
-                                            value={formData.email}
-                                            onChange={handleChange}
-                                            placeholder="Enter your email"
-                                        />
-                                        {errors.email && <div className="invalid-feedback">{errors.email}</div>}
-                                    </div>
-
-                                    <div className="mb-3">
-                                        <label htmlFor="password" className="form-label">Password*</label>
-                                        <input
-                                            type="password"
-                                            className={`form-control ${errors.password ? "is-invalid" : ""}`}
-                                            id="password"
-                                            name="password"
-                                            value={formData.password}
-                                            onChange={handleChange}
-                                            placeholder="Enter your password"
-                                        />
-                                        {errors.password && <div className="invalid-feedback">{errors.password}</div>}
-                                    </div>
-
-                                    <div className="d-grid gap-2 mt-4">
-                                        <button type="submit" className="btn btn-danger btn-lg">Login to Admin Panel</button>
-                                    </div>
-                                </form>
-
-                                <div className="text-center mt-4">
-                                    <p>Need an admin account? <Link to="/register/admin" className="text-danger">Register here</Link></p>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
+                <div className="mb-3">
+                    <label htmlFor="email" className="form-label">{t('form.email')}</label>
+                    <input
+                        type="email"
+                        className={`form-control ${errors.email ? "is-invalid" : ""}`}
+                        id="email"
+                        name="email"
+                        value={formData.email}
+                        onChange={handleChange}
+                        autoComplete="email"
+                    />
+                    {errors.email && <div className="invalid-feedback">{t(errors.email)}</div>}
                 </div>
-            </div>
-            <Footer />
-        </>
+                <div className="mb-3">
+                    <label htmlFor="password" className="form-label">{t('form.password')}</label>
+                    <input
+                        type="password"
+                        className={`form-control ${errors.password ? "is-invalid" : ""}`}
+                        id="password"
+                        name="password"
+                        value={formData.password}
+                        onChange={handleChange}
+                        autoComplete="current-password"
+                    />
+                    {errors.password && <div className="invalid-feedback">{t(errors.password)}</div>}
+                </div>
+                <button type="submit" className="btn btn-primary btn-lg tk-auth__submit">
+                    {t('nav.signIn')} <ArrowRight size={18} aria-hidden="true" />
+                </button>
+            </form>
+            <p className="tk-auth__alt">{t('login.admin.needAccess')} <Link to="/register/admin">{t('login.admin.registerLink')}</Link></p>
+        </AuthShell>
     );
 };
 
